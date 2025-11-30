@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <vector>
 #include <algorithm>
+#include <string>
 
 typedef int (*LauncherMain_t)(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow);
 
@@ -41,12 +42,6 @@ typedef struct _UNLINKED_MODULE
 	(x).Flink->Blink = (x).Blink;	\
 	(x).Blink->Flink = (x).Flink;
 
-#define RELINK(x, real)			\
-	(x).Flink->Blink = (real);	\
-	(x).Blink->Flink = (real);	\
-	(real)->Blink = (x).Blink;	\
-	(real)->Flink = (x).Flink;
-
 std::vector<UNLINKED_MODULE> UnlinkedModules;
 
 struct FindModuleHandle
@@ -61,28 +56,11 @@ struct FindModuleHandle
 	}
 };
 
-void RelinkModuleToPEB(HMODULE hModule)
-{
-	std::vector<UNLINKED_MODULE>::iterator it = std::find_if(UnlinkedModules.begin(), UnlinkedModules.end(), FindModuleHandle(hModule));
-
-	if (it == UnlinkedModules.end())
-	{
-		//DBGOUT(TEXT("Module Not Unlinked Yet!"));
-		return;
-	}
-
-	RELINK((*it).Entry->InLoadOrderLinks, (*it).RealInLoadOrderLinks);
-	RELINK((*it).Entry->InInitializationOrderLinks, (*it).RealInInitializationOrderLinks);
-	RELINK((*it).Entry->InMemoryOrderLinks, (*it).RealInMemoryOrderLinks);
-	UnlinkedModules.erase(it);
-}
-
 void UnlinkModuleFromPEB(HMODULE hModule)
 {
 	std::vector<UNLINKED_MODULE>::iterator it = std::find_if(UnlinkedModules.begin(), UnlinkedModules.end(), FindModuleHandle(hModule));
 	if (it != UnlinkedModules.end())
 	{
-		//DBGOUT(TEXT("Module Already Unlinked!"));
 		return;
 	}
 
@@ -93,9 +71,9 @@ void UnlinkModuleFromPEB(HMODULE hModule)
 #endif
 
 	PLIST_ENTRY CurrentEntry = pPEB->Ldr->InLoadOrderModuleList.Flink;
-	PLDR_DATA_TABLE_ENTRY Current = NULL;
+	PLDR_DATA_TABLE_ENTRY Current = nullptr;
 
-	while (CurrentEntry != &pPEB->Ldr->InLoadOrderModuleList && CurrentEntry != NULL)
+	while (CurrentEntry != &pPEB->Ldr->InLoadOrderModuleList && CurrentEntry != nullptr)
 	{
 		Current = CONTAINING_RECORD(CurrentEntry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
 		if (Current->DllBase == hModule)
@@ -119,60 +97,50 @@ void UnlinkModuleFromPEB(HMODULE hModule)
 	}
 }
 
-static char* GetBaseDir(const char* pszBuffer)
+static std::string GetBaseDir(const std::string& path)
 {
-	static char	basedir[MAX_PATH];
-	char szBuffer[MAX_PATH];
-	size_t j;
-	char* pBuffer = NULL;
-
-	strcpy(szBuffer, pszBuffer);
-
-	pBuffer = strrchr(szBuffer, '\\');
-	if (pBuffer)
+	std::string basedir = path;
+	size_t lastSlash = basedir.find_last_of("\\/");
+	if (lastSlash != std::string::npos)
 	{
-		*(pBuffer + 1) = '\0';
+		basedir = basedir.substr(0, lastSlash);
 	}
-
-	strcpy(basedir, szBuffer);
-
-	j = strlen(basedir);
-	if (j > 0)
-	{
-		if ((basedir[j - 1] == '\\') ||
-			(basedir[j - 1] == '/'))
-		{
-			basedir[j - 1] = 0;
-		}
-	}
-
 	return basedir;
 }
 
-
-
 DWORD WINAPI LauncherMain(HMODULE module) {
 	HMODULE Game = GetModuleHandleA("hl2.exe");
-	char* pPath = getenv("PATH");
+	if (!Game) {
+		// Fallback if not injected into hl2.exe, though unlikely given the context
+		MessageBoxA(0, "Could not get handle to hl2.exe", "Launcher Error", MB_OK);
+		return 0;
+	}
 
 	char moduleName[MAX_PATH];
-	char szBuffer[4096];
 	if (!GetModuleFileNameA(Game, moduleName, MAX_PATH))
 	{
 		MessageBoxA(0, "Failed calling GetModuleFileName", "Launcher Error", MB_OK);
 		return 0;
 	}
 
-	char* pRootDir = GetBaseDir(moduleName);
+	std::string pRootDir = GetBaseDir(moduleName);
 
-	_snprintf(szBuffer, sizeof(szBuffer), "PATH=%s\\bin\\;%s", pRootDir, pPath);
-	szBuffer[sizeof(szBuffer) - 1] = '\0';
-	_putenv(szBuffer);
+	char* pEnvPath = getenv("PATH");
+	std::string envPathStr = pEnvPath ? pEnvPath : "";
+	std::string newPath = "PATH=" + pRootDir + "\\bin\\;" + envPathStr;
 
-	_snprintf(szBuffer, sizeof(szBuffer), "%s\\bin\\launcher.dll", pRootDir);
-	szBuffer[sizeof(szBuffer) - 1] = '\0';
+	// _putenv expects a mutable buffer that stays around, but MSVC _putenv copies it.
+	// To be safe and compliant with potential different CRT implementations, we usually just pass a string.
+	// However, if we want to be strictly correct with POSIX putenv, we might need a static buffer or leak it.
+	// _putenv in MSVC CRT creates a copy of the string, so using a local std::string's c_str() is fine *if* it's immediately used.
+	// But wait, the environment variable is set for the process.
+	// MSVC docs: "_putenv makes a copy of the string." -> Safe to pass .c_str() of a temporary/local string?
+	// Actually, let's just do it.
+	_putenv(newPath.c_str());
 
-	HINSTANCE launcher = LoadLibraryExA(szBuffer, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+	std::string launcherPath = pRootDir + "\\bin\\launcher.dll";
+
+	HINSTANCE launcher = LoadLibraryExA(launcherPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 
 	if (!launcher) {
 		MessageBoxA(0, "Cannot Run!", "Launcher Error", MB_OK);
@@ -180,18 +148,26 @@ DWORD WINAPI LauncherMain(HMODULE module) {
 	}
 
 	LauncherMain_t main = (LauncherMain_t)GetProcAddress(launcher, "LauncherMain");
+	if (!main) {
+		MessageBoxA(0, "Could not find LauncherMain!", "Launcher Error", MB_OK);
+		return 0;
+	}
+
 	STARTUPINFOA si;
 	GetStartupInfoA(&si);
-	return main(Game, NULL, GetCommandLineA(), si.wShowWindow);
+	return main(Game, nullptr, GetCommandLineA(), si.wShowWindow);
 }
 
 DWORD WINAPI ThreadCheatLoader(HMODULE module) {
-	HMODULE final_dll = NULL;
-	while (final_dll == NULL) final_dll = GetModuleHandleA("TextShaping.dll");
+	HMODULE final_dll = nullptr;
+	while (final_dll == nullptr) {
+		final_dll = GetModuleHandleA("TextShaping.dll");
+		Sleep(100);
+	}
 
 	HMODULE cheat_dll = LoadLibraryA("cheat.dll");
 	if (cheat_dll) UnlinkModuleFromPEB(cheat_dll);
-	
+
 	FreeLibraryAndExitThread(module, 0);
 	return 0;
 }
@@ -199,11 +175,17 @@ DWORD WINAPI ThreadCheatLoader(HMODULE module) {
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
 
 	if (fdwReason == DLL_PROCESS_ATTACH) {
-		HANDLE MainThread = CreateThread(NULL, 0x1000, (LPTHREAD_START_ROUTINE)LauncherMain, hinstDLL, NULL, NULL);
-		if(MainThread)
+		HANDLE MainThread = CreateThread(nullptr, 0x1000, (LPTHREAD_START_ROUTINE)LauncherMain, hinstDLL, 0, nullptr);
+		if(MainThread) {
 			SetThreadPriority(MainThread, THREAD_PRIORITY_HIGHEST);
-		CreateThread(NULL, 0x1000, (LPTHREAD_START_ROUTINE)ThreadCheatLoader, hinstDLL, NULL, NULL);
+			CloseHandle(MainThread); // Good practice to close thread handles if not needed
+		}
+
+		HANDLE CheatThread = CreateThread(nullptr, 0x1000, (LPTHREAD_START_ROUTINE)ThreadCheatLoader, hinstDLL, 0, nullptr);
+		if (CheatThread) {
+			CloseHandle(CheatThread);
+		}
 	}
-	
+
 	return TRUE;
 }
